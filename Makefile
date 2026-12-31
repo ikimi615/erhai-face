@@ -1,8 +1,18 @@
 BUILD_DIR := build
 SWIFT_SOURCES := $(wildcard Sources/erhai-face/*.swift)
 ORT_OBJ := $(BUILD_DIR)/ort_shim.o
-ORT_INC := /opt/homebrew/opt/onnxruntime/include/onnxruntime
-ORT_LIB := /opt/homebrew/opt/onnxruntime/lib
+
+VENDOR_ORT := $(abspath vendor/onnxruntime)
+BREW_ORT := /opt/homebrew/opt/onnxruntime
+
+ifneq ($(wildcard $(VENDOR_ORT)/lib/libonnxruntime.dylib),)
+  ORT_INC_FLAGS := -I$(VENDOR_ORT)/include
+  ORT_LIB := $(VENDOR_ORT)/lib
+else
+  ORT_INC_FLAGS := -I$(BREW_ORT)/include/onnxruntime -I$(BREW_ORT)/include
+  ORT_LIB := $(BREW_ORT)/lib
+endif
+
 BUNDLED_ORT_LIB := /usr/local/lib/erhai-face
 BIN := $(BUILD_DIR)/erhai-face
 PAM_SO := $(BUILD_DIR)/pam_erhaiface.so
@@ -13,7 +23,7 @@ CODESIGN_ID ?= $(if $(DETECTED_CERT),$(DETECTED_CERT),-)
 
 FRAMEWORKS := -framework Foundation -framework AppKit -framework SwiftUI -framework AVFoundation -framework Vision -framework CoreML -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework ImageIO -framework Accelerate -framework Security -framework ApplicationServices -framework IOKit
 
-.PHONY: all clean setup-codesign download-models download-models-apache install-all install-sudo uninstall-sudo install-daemon uninstall-daemon uninstall
+.PHONY: all clean setup-codesign download-ort download-models download-models-apache install-all install-sudo uninstall-sudo install-daemon uninstall-daemon uninstall
 
 all: $(BIN) $(PAM_SO)
 
@@ -21,7 +31,7 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 $(ORT_OBJ): Sources/erhai-face/ort_shim.c Sources/erhai-face/ort_shim.h | $(BUILD_DIR)
-	clang -O2 -Wall -Wextra -arch arm64 -I$(ORT_INC) -c Sources/erhai-face/ort_shim.c -o $(ORT_OBJ)
+	clang -O2 -Wall -Wextra -arch arm64 $(ORT_INC_FLAGS) -c Sources/erhai-face/ort_shim.c -o $(ORT_OBJ)
 
 $(BIN): $(SWIFT_SOURCES) $(ORT_OBJ) Sources/erhai-face/ort_shim.h Info.plist Entitlements.plist | $(BUILD_DIR)
 	swiftc -O -target arm64-apple-macosx15.0 \
@@ -39,6 +49,9 @@ $(PAM_SO): pam/pam_erhaiface.c | $(BUILD_DIR)
 
 setup-codesign:
 	bash scripts/setup-codesign.sh
+
+download-ort:
+	bash scripts/download-onnxruntime.sh
 
 download-models:
 	bash scripts/download-models.sh

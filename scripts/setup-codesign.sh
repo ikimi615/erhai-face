@@ -42,7 +42,12 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   -config "$OPENSSL_CNF" >/dev/null 2>&1
 
 P12_PASS="$(openssl rand -hex 16)"
+P12_EXTRA_FLAGS=(-certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1)
+if openssl version 2>/dev/null | grep -qi '^OpenSSL 3'; then
+  P12_EXTRA_FLAGS+=(-legacy)
+fi
 openssl pkcs12 -export \
+  "${P12_EXTRA_FLAGS[@]}" \
   -inkey "$TMP_DIR/key.pem" \
   -in "$TMP_DIR/cert.pem" \
   -out "$TMP_DIR/cert.p12" \

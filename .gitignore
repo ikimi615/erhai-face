@@ -1,5 +1,6 @@
-# Build artifacts
+# Build artifacts & vendored precompiled runtimes
 build/
+vendor/
 *.o
 *.dylib
 *.so

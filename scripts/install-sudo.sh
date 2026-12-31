@@ -9,6 +9,7 @@ BIN_DST="/usr/local/bin/erhai-face"
 PAM_DIR="/usr/local/lib/pam"
 PAM_DST="$PAM_DIR/pam_erhaiface.so"
 BUNDLED_LIB_DIR="/usr/local/lib/erhai-face"
+VENDOR_ORT_LIB="$ROOT_DIR/vendor/onnxruntime/lib"
 BREW_ORT_LIB="/opt/homebrew/opt/onnxruntime/lib"
 SUDO_LOCAL="/etc/pam.d/sudo_local"
 PAM_LINE="auth       sufficient     /usr/local/lib/pam/pam_erhaiface.so"
@@ -16,6 +17,17 @@ PAM_LINE="auth       sufficient     /usr/local/lib/pam/pam_erhaiface.so"
 CERT_NAME="Erhai Face Local Signer"
 DETECTED_CERT="$(security find-identity -v -p codesigning 2>/dev/null | grep -F "$CERT_NAME" | head -n1 | awk '{print $2}' || true)"
 CODESIGN_ID="${CODESIGN_ID:-${DETECTED_CERT:--}}"
+
+resolve_real_file() {
+  local target="$1"
+  while [[ -L "$target" ]]; do
+    local dir
+    dir="$(cd -P "$(dirname "$target")" && pwd)"
+    target="$(readlink "$target")"
+    [[ "$target" != /* ]] && target="$dir/$target"
+  done
+  printf "%s/%s\n" "$(cd -P "$(dirname "$target")" && pwd)" "$(basename "$target")"
+}
 
 if [[ ! -f "$BIN_SRC" || ! -f "$PAM_SRC" ]]; then
   echo "未找到编译产物，请先运行 make"
@@ -27,16 +39,27 @@ sudo install -d -m 0755 -o root -g wheel /usr/local/bin "$PAM_DIR" "$BUNDLED_LIB
 sudo install -m 0755 -o root -g wheel "$BIN_SRC" "$BIN_DST"
 sudo install -m 0644 -o root -g wheel "$PAM_SRC" "$PAM_DST"
 
-# Bundle libonnxruntime into root:wheel-protected /usr/local/lib/erhai-face and strip /opt/homebrew rpath
-if [[ -f "$BREW_ORT_LIB/libonnxruntime.dylib" ]]; then
+ORT_SRC_LIB=""
+if [[ -f "$VENDOR_ORT_LIB/libonnxruntime.dylib" ]]; then
+  ORT_SRC_LIB="$VENDOR_ORT_LIB"
+elif [[ -f "$BREW_ORT_LIB/libonnxruntime.dylib" ]]; then
+  ORT_SRC_LIB="$BREW_ORT_LIB"
+fi
+
+# Bundle libonnxruntime into root:wheel-protected /usr/local/lib/erhai-face and strip user-writable rpaths
+if [[ -n "$ORT_SRC_LIB" ]]; then
   echo "正在将 libonnxruntime 隔离封装到 $BUNDLED_LIB_DIR (root:wheel 0644)..."
-  ORT_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BREW_ORT_LIB/libonnxruntime.dylib")"
+  if [[ -e "$ORT_SRC_LIB/libonnxruntime.1.dylib" ]]; then
+    ORT_REAL="$(resolve_real_file "$ORT_SRC_LIB/libonnxruntime.1.dylib")"
+  else
+    ORT_REAL="$(resolve_real_file "$ORT_SRC_LIB/libonnxruntime.dylib")"
+  fi
   ORT_REAL_BASE="$(basename "$ORT_REAL")"
   sudo install -m 0644 -o root -g wheel "$ORT_REAL" "$BUNDLED_LIB_DIR/$ORT_REAL_BASE"
 
   # Determine the linked install name recorded inside erhai-face
   LINKED_ORT="$(otool -L "$BIN_DST" | awk '/libonnxruntime/ {print $1; exit}')"
-  LINKED_BASE="$(basename "${LINKED_ORT:-libonnxruntime.dylib}")"
+  LINKED_BASE="$(basename "${LINKED_ORT:-libonnxruntime.1.dylib}")"
 
   sudo install_name_tool -id "@rpath/$LINKED_BASE" "$BUNDLED_LIB_DIR/$ORT_REAL_BASE" 2>/dev/null || true
   if [[ "$LINKED_BASE" != "$ORT_REAL_BASE" ]]; then
@@ -47,10 +70,12 @@ if [[ -f "$BREW_ORT_LIB/libonnxruntime.dylib" ]]; then
   fi
   sudo codesign --force --sign "$CODESIGN_ID" "$BUNDLED_LIB_DIR/$ORT_REAL_BASE"
 
-  # Rewrite any direct /opt/homebrew reference to @rpath and remove untrusted user-writable rpath
+  # Rewrite any direct path reference to @rpath and remove untrusted user-writable rpaths
   if [[ -n "$LINKED_ORT" && "$LINKED_ORT" != "@rpath/"* ]]; then
     sudo install_name_tool -change "$LINKED_ORT" "@rpath/$LINKED_BASE" "$BIN_DST"
   fi
+  sudo install_name_tool -delete_rpath "$ORT_SRC_LIB" "$BIN_DST" 2>/dev/null || true
+  sudo install_name_tool -delete_rpath "$VENDOR_ORT_LIB" "$BIN_DST" 2>/dev/null || true
   sudo install_name_tool -delete_rpath "$BREW_ORT_LIB" "$BIN_DST" 2>/dev/null || true
   sudo install_name_tool -add_rpath "$BUNDLED_LIB_DIR" "$BIN_DST" 2>/dev/null || true
 fi

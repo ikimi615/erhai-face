@@ -40,14 +40,13 @@ if ! command -v swiftc >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1; th
   exit 1
 fi
 
-if [[ ! -d "/opt/homebrew/opt/onnxruntime/lib" ]]; then
-  if command -v brew >/dev/null 2>&1; then
-    echo "· 未检测到 onnxruntime，正在通过 Homebrew 自动安装..."
-    brew install onnxruntime
-  else
-    echo "✗ 未找到 /opt/homebrew/opt/onnxruntime，且未安装 Homebrew。请先安装 Homebrew 并执行: brew install onnxruntime"
-    exit 1
-  fi
+if [[ -f "$ROOT_DIR/vendor/onnxruntime/lib/libonnxruntime.dylib" ]]; then
+  echo "✓ 检测到本地预编译 ONNX Runtime ($ROOT_DIR/vendor/onnxruntime)"
+elif [[ -f "/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib" ]]; then
+  echo "✓ 检测到 Homebrew ONNX Runtime (/opt/homebrew/opt/onnxruntime)"
+else
+  echo "· 未安装 Homebrew onnxruntime，自动拉取微软官方预编译 macOS arm64 ONNX Runtime..."
+  bash "$ROOT_DIR/scripts/download-onnxruntime.sh"
 fi
 echo "✓ 工具链与 onnxruntime 已就绪"
 
