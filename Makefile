@@ -13,7 +13,7 @@ CODESIGN_ID ?= $(if $(DETECTED_CERT),$(DETECTED_CERT),-)
 
 FRAMEWORKS := -framework Foundation -framework AppKit -framework SwiftUI -framework AVFoundation -framework Vision -framework CoreML -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework ImageIO -framework Accelerate -framework Security -framework ApplicationServices -framework IOKit
 
-.PHONY: all clean setup-codesign download-models download-models-apache install-sudo uninstall-sudo install-daemon uninstall-daemon uninstall
+.PHONY: all clean setup-codesign download-models download-models-apache install-all install-sudo uninstall-sudo install-daemon uninstall-daemon uninstall
 
 all: $(BIN) $(PAM_SO)
 
@@ -45,6 +45,9 @@ download-models:
 
 download-models-apache:
 	bash scripts/download-models.sh --apache-only
+
+install-all:
+	bash scripts/install-tablet.sh
 
 install-sudo: all
 	bash scripts/install-sudo.sh
