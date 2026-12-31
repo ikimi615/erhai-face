@@ -5,15 +5,77 @@ import CoreGraphics
 import IOKit
 import IOKit.pwr_mgt
 
+/// Pre-fetches the Keychain secret into an `mlock()`-backed buffer concurrently with
+/// the ~307ms camera sensor power-on, and wipes (`memset_s`) immediately upon consumption or abort.
+private final class EphemeralSecretPrefetch {
+    private let sem = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var secret: LockedSecret?
+    private var status: OSStatus = errSecItemNotFound
+    private var fetchMs: Int = 0
+    private var disposed = false
+
+    init() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let t0 = Date()
+            let (sec, st) = PasswordKeychain.loadLockedSecret()
+            let dt = Int(Date().timeIntervalSince(t0) * 1000)
+            guard let self = self else {
+                sec?.wipe()
+                return
+            }
+            self.lock.lock()
+            if self.disposed {
+                self.lock.unlock()
+                sec?.wipe()
+            } else {
+                self.secret = sec
+                self.status = st
+                self.fetchMs = dt
+                self.lock.unlock()
+            }
+            self.sem.signal()
+        }
+    }
+
+    func take(timeout: TimeInterval = 1.5) -> (LockedSecret?, OSStatus, Int) {
+        _ = sem.wait(timeout: .now() + timeout)
+        lock.lock()
+        let sec = secret
+        let st = status
+        let ms = fetchMs
+        secret = nil
+        disposed = true
+        lock.unlock()
+        return (sec, st, ms)
+    }
+
+    func discard() {
+        lock.lock()
+        let sec = secret
+        secret = nil
+        disposed = true
+        lock.unlock()
+        sec?.wipe()
+    }
+
+    deinit {
+        discard()
+    }
+}
+
 final class UnlockDaemon {
     private let paths: Paths
     private var isLocked = false
     private var lastLockTime: Date = .distantPast
     private var consecutivePasswordFailures = 0
-    private var verifyInFlight = false
     private let maxPasswordFailures = 2
-    private var cachedPassword: String?
-    private let passwordLock = NSLock()
+
+    // Thread-safe singleflight verification state (shared across wake, GUI auth, and sudo RPC)
+    private let verifyLock = NSLock()
+    private var verifyInFlight = false
+    private var verifyWaiters: [((Bool, String)) -> Void] = []
+
     private var cachedStore: TemplateStore?
     private var cachedStoreMtime: Date?
     private let storeLock = NSLock()
@@ -76,9 +138,55 @@ final class UnlockDaemon {
         return AXIsProcessTrustedWithOptions(opts)
     }
 
+    // MARK: - Singleflight Verification Gate
+
+    private func isVerifyCurrentlyInFlight() -> Bool {
+        verifyLock.lock()
+        defer { verifyLock.unlock() }
+        return verifyInFlight
+    }
+
+    private func tryBeginExclusiveVerify() -> Bool {
+        verifyLock.lock()
+        defer { verifyLock.unlock() }
+        if verifyInFlight { return false }
+        verifyInFlight = true
+        return true
+    }
+
+    /// Atomically starts a new verification session (returns `true`) or subscribes `waiter`
+    /// to receive the result of the session currently in flight (returns `false`).
+    private func beginOrJoinVerify(waiter: @escaping ((Bool, String)) -> Void) -> Bool {
+        verifyLock.lock()
+        defer { verifyLock.unlock() }
+        if verifyInFlight {
+            verifyWaiters.append(waiter)
+            return false
+        }
+        verifyInFlight = true
+        return true
+    }
+
+    private func finishVerify(matched: Bool, info: String) {
+        verifyLock.lock()
+        verifyInFlight = false
+        let waiters = verifyWaiters
+        verifyWaiters.removeAll()
+        verifyLock.unlock()
+        for waiter in waiters {
+            waiter((matched, info))
+        }
+    }
+
+    // MARK: - Daemon Main Loop
+
     func run() {
+        let startupCfg = paths.loadConfig()
+        // Disable core dumps unconditionally; enable PT_DENY_ATTACH unless daemonDebug is explicitly enabled.
+        erhai_harden_process(startupCfg.daemonDebug ? 0 : 1)
+
         isLocked = Self.isScreenCurrentlyLocked()
-        log("unlock-daemon started (pid=\(getpid()), initialLocked=\(isLocked), axTrusted=\(Self.isAccessibilityTrusted(prompt: false)))")
+        log("unlock-daemon started (pid=\(getpid()), initialLocked=\(isLocked), axTrusted=\(Self.isAccessibilityTrusted(prompt: false)), hardened=\(!startupCfg.daemonDebug))")
 
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
@@ -134,28 +242,28 @@ final class UnlockDaemon {
             }
         }
 
-        // Pre-warm Glance animation pill, Vision models (both CPU & GPU), Keychain, and AVF session
+        // Pre-warm Glance animation pill, recognizer models, and AVF session (NO persistent password in RAM)
         FaceHUDController.shared.preload()
         FaceHUDController.shared.setLockSpaceActive(isLocked)
         dnc.addObserver(forName: NSNotification.Name("com.erhai.face.keychainChanged"), object: nil, queue: .main) { [weak self] _ in
-            self?.reloadCachedPassword(reason: "keychainChanged")
+            self?.consecutivePasswordFailures = 0
+            self?.log("keychain credentials updated (ephemeral on-demand mode active)")
         }
         DispatchQueue.global(qos: .userInitiated).async {
             let t0 = Date()
             let cfg = self.paths.loadConfig()
             FaceEngine.warmUp(engine: cfg.engine, forceCPU: cfg.forceCPU, onnxThreads: cfg.onnxThreads)
-            if cfg.engine != "onnx" && cfg.forceCPU {
-                // Also pre-warm GPU path for instant unlocked `sudo` verification
+            if cfg.engine != "onnx" && cfg.engine != "sface" && cfg.forceCPU {
+                // Also pre-warm GPU path for instant unlocked `sudo` verification on Vision engine
                 FaceEngine.warmUp(engine: cfg.engine, forceCPU: false, onnxThreads: cfg.onnxThreads)
             }
             let avfReady = self.warmAVF.prepareIfAuthorized()
             let camAuth = WarmAVFCapture.authorizationStatusString
             _ = self.loadCachedStore()
-            self.log("warm-up done in \(Int(Date().timeIntervalSince(t0) * 1000))ms (engine=\(cfg.engine), onnx=\(FaceEngine.isOnnxAvailable), forceCPU=\(cfg.forceCPU), avfReady=\(avfReady), camAuth=\(camAuth))")
+            self.log("warm-up done in \(Int(Date().timeIntervalSince(t0) * 1000))ms (engine=\(cfg.engine), onnxReady=\(FaceEngine.isOnnxEngineReady(for: cfg.engine)), fas=\(FaceEngine.isAntiSpoofAvailable), forceCPU=\(cfg.forceCPU), avfReady=\(avfReady), camAuth=\(camAuth))")
             if cfg.backend != "erhai" && camAuth == "notDetermined" {
                 self.triggerCameraPermissionRequest(reason: "startup")
             }
-            self.reloadCachedPassword(reason: "startup")
         }
         startVerifyRPCServer()
         startGUIAuthMonitor()
@@ -286,7 +394,7 @@ final class UnlockDaemon {
     }
 
     private func handleEarlyWake(source: String) {
-        if verifyInFlight { return }
+        if isVerifyCurrentlyInFlight() { return }
         guard Self.isScreenCurrentlyLocked() else { return }
         isLocked = true
         earlyWakeStart = Date()
@@ -303,7 +411,7 @@ final class UnlockDaemon {
             }
             return
         }
-        if verifyInFlight {
+        if isVerifyCurrentlyInFlight() {
             if let early = earlyWakeStart, !earlyWakeSource.isEmpty, source != earlyWakeSource {
                 let leadMs = Int(Date().timeIntervalSince(early) * 1000)
                 log("wake(\(source)): already in flight (headStart=\(leadMs)ms from \(earlyWakeSource))")
@@ -319,7 +427,7 @@ final class UnlockDaemon {
             return
         }
 
-        let cfg = paths.loadConfig()
+        let cfg = loadCachedConfig()
         let sinceLock = Date().timeIntervalSince(lastLockTime)
         if source != "manual" && sinceLock < cfg.lockCooldownSeconds {
             let delay = cfg.lockCooldownSeconds - sinceLock
@@ -335,7 +443,7 @@ final class UnlockDaemon {
     }
 
     /// Runs a tiny Unix-domain socket RPC (`~/.config/erhai-face/verify.sock`, mode 0600)
-    /// so `sudo` PAM verifies through the already-warm daemon (warm Vision + GPU + AVF stream).
+    /// so `sudo` PAM verifies through the already-warm daemon with singleflight request coalescing.
     private func startVerifyRPCServer() {
         try? paths.ensureConfigDir()
         let sockPath = socketPath
@@ -372,7 +480,7 @@ final class UnlockDaemon {
             return
         }
         chmod(sockPath, 0o600)
-        guard listen(fd, 4) == 0 else {
+        guard listen(fd, 8) == 0 else {
             log("rpc listen failed: errno=\(errno)")
             close(fd)
             return
@@ -408,18 +516,41 @@ final class UnlockDaemon {
         }
     }
 
-    /// Unlocked verification path (`sudo`): uses warm GPU Vision (88ms) + warm AVF stream when available.
+    /// Unlocked verification path (`sudo`): coalesces concurrent requests onto one active camera stream.
     private func runRPCVerify() -> (Bool, String) {
         guard !paths.isPaused() else { return (false, "paused") }
         let store = loadCachedStore()
         guard !store.templates.isEmpty else { return (false, "no_templates") }
-        let cfg = paths.loadConfig()
+        let cfg = loadCachedConfig()
+
+        let joinSem = DispatchSemaphore(value: 0)
+        var joinedResult: (Bool, String) = (false, "coalesced_timeout")
+        let isLeader = beginOrJoinVerify { res in
+            joinedResult = res
+            joinSem.signal()
+        }
+        if !isLeader {
+            let waitLimit = min(6.0, max(2.0, cfg.timeoutSeconds + 0.5))
+            if joinSem.wait(timeout: .now() + waitLimit) == .timedOut {
+                log("rpc: coalesced waiter timed out")
+                return (false, "coalesced_timeout")
+            }
+            log("rpc: coalesced onto in-flight verification -> matched=\(joinedResult.0)")
+            return joinedResult
+        }
+
+        var matched = false
+        var info = "aborted"
+        defer {
+            finishVerify(matched: matched, info: info)
+        }
+
         let locked = Self.isScreenCurrentlyLocked()
         let useCPU = locked ? cfg.forceCPU : false
         let tStart = Date()
 
         FaceHUDController.shared.show(state: .scanning, label: "正在识别面容", autoHideAfter: 6.0)
-        let (matched, info) = performFastMatch(
+        (matched, info) = performFastMatch(
             source: "rpc",
             store: store,
             cfg: cfg,
@@ -465,8 +596,9 @@ final class UnlockDaemon {
                 switch res {
                 case .success(let face):
                     let m = FaceEngine.match(embedding: face.embedding, revision: face.revision, model: face.model, against: store.templates, config: cfg)
-                    self.log(String(format: "attempt(%@-avf) #%d: cap=%dms vis=%dms total=%dms eng=%@ cpu=%@ dist=%.4f cos=%.4f thr=%.4f match=%@",
-                                    source, attemptNum, capMs, visMs, totalMs, face.model, useCPU ? "Y" : "N",
+                    let liveStr = face.livenessScore.map { String(format: "%.2f", $0) } ?? "n/a"
+                    self.log(String(format: "attempt(%@-avf) #%d: cap=%dms vis=%dms total=%dms eng=%@ cpu=%@ live=%@ dist=%.4f cos=%.4f thr=%.4f match=%@",
+                                    source, attemptNum, capMs, visMs, totalMs, face.model, useCPU ? "Y" : "N", liveStr,
                                     m.bestDistance, m.bestCosine, m.threshold, m.matched ? "YES" : "NO"))
                     lastInfo = String(format: "%.4f %.4f", m.bestDistance, m.bestCosine)
                     if m.matched {
@@ -484,6 +616,10 @@ final class UnlockDaemon {
                     lastInfo = String(format: "too_dark:%.2f", b)
                 case .eyesMissing:
                     lastInfo = "eyes_missing"
+                case .spoofDetected(let score):
+                    lastInfo = String(format: "spoof_detected:%.2f", score)
+                    self.log(String(format: "attempt(%@-avf) #%d: cap=%dms vis=%dms spoof blocked (liveness=%.2f < %.2f)",
+                                    source, attemptNum, capMs, visMs, score, cfg.antiSpoofThreshold))
                 case .failed(let msg):
                     lastInfo = msg
                 }
@@ -515,8 +651,9 @@ final class UnlockDaemon {
                 switch res {
                 case .success(let face):
                     let m = FaceEngine.match(embedding: face.embedding, revision: face.revision, model: face.model, against: store.templates, config: cfg)
-                    log(String(format: "attempt(%@) #%d: cap=%dms vis=%dms total=%dms eng=%@ cpu=%@ dist=%.4f cos=%.4f thr=%.4f match=%@",
-                                   source, i, capMs, visMs, totalMs, face.model, useCPU ? "Y" : "N",
+                    let liveStr = face.livenessScore.map { String(format: "%.2f", $0) } ?? "n/a"
+                    log(String(format: "attempt(%@) #%d: cap=%dms vis=%dms total=%dms eng=%@ cpu=%@ live=%@ dist=%.4f cos=%.4f thr=%.4f match=%@",
+                                   source, i, capMs, visMs, totalMs, face.model, useCPU ? "Y" : "N", liveStr,
                                    m.bestDistance, m.bestCosine, m.threshold, m.matched ? "YES" : "NO"))
                     lastInfo = String(format: "%.4f %.4f", m.bestDistance, m.bestCosine)
                     if m.matched {
@@ -531,6 +668,10 @@ final class UnlockDaemon {
                     lastInfo = String(format: "too_dark:%.2f", b)
                 case .eyesMissing:
                     lastInfo = "eyes_missing"
+                case .spoofDetected(let score):
+                    lastInfo = String(format: "spoof_detected:%.2f", score)
+                    log(String(format: "attempt(%@) #%d: spoof blocked (liveness=%.2f < %.2f)",
+                                   source, i, score, cfg.antiSpoofThreshold))
                 case .failed(let msg):
                     lastInfo = msg
                 }
@@ -555,6 +696,8 @@ final class UnlockDaemon {
         cachedConfigMtime = mtime
         return loaded
     }
+
+    // MARK: - GUI SecurityAgent Prompt Autofill
 
     private func startGUIAuthMonitor() {
         let timer = DispatchSource.makeTimerSource(queue: guiAuthQueue)
@@ -618,7 +761,7 @@ final class UnlockDaemon {
             guiAuthKeyLock.unlock()
             return
         }
-        guard !verifyInFlight,
+        guard !isVerifyCurrentlyInFlight(),
               !paths.isPaused(),
               Self.isAccessibilityTrusted(prompt: false) else {
             return
@@ -646,24 +789,33 @@ final class UnlockDaemon {
         }
     }
 
+    private func isTargetAuthFieldStillFocused(_ target: (pid: pid_t, bundleID: String, key: String)) -> Bool {
+        guard !Self.isScreenCurrentlyLocked(),
+              let nowTarget = focusedTrustedAuthField() else {
+            return false
+        }
+        return nowTarget.pid == target.pid && nowTarget.bundleID == target.bundleID
+    }
+
     private func attemptGUIAuth(target: (pid: pid_t, bundleID: String, key: String), cfg: AppConfig) {
-        guard !verifyInFlight, !Self.isScreenCurrentlyLocked(), !paths.isPaused() else { return }
+        guard !Self.isScreenCurrentlyLocked(), !paths.isPaused() else { return }
         let store = loadCachedStore()
         guard !store.templates.isEmpty, PasswordKeychain.exists() else { return }
+        guard tryBeginExclusiveVerify() else { return }
 
-        verifyInFlight = true
         let tStart = Date()
+        let prefetch = EphemeralSecretPrefetch()
         log("gui-auth: detected \(target.bundleID) (pid=\(target.pid))")
         FaceHUDController.shared.show(state: .scanning, label: "正在识别面容", autoHideAfter: 6.0)
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let self = self else { return }
+        DispatchQueue.global(qos: .userInteractive).async {
+            var matched = false
+            var info = "aborted"
             defer {
-                DispatchQueue.main.async {
-                    self.verifyInFlight = false
-                }
+                prefetch.discard()
+                self.finishVerify(matched: matched, info: info)
             }
-            let (matched, _) = self.performFastMatch(
+            (matched, info) = self.performFastMatch(
                 source: "gui-auth",
                 store: store,
                 cfg: cfg,
@@ -671,48 +823,36 @@ final class UnlockDaemon {
                 tStart: tStart,
                 stopIfUnlocked: false
             )
-            guard !Self.isScreenCurrentlyLocked(),
-                  let nowTarget = self.focusedTrustedAuthField(),
-                  nowTarget.pid == target.pid,
-                  nowTarget.bundleID == target.bundleID else {
+            guard self.isTargetAuthFieldStillFocused(target) else {
                 FaceHUDController.shared.show(state: .hide)
                 self.log("gui-auth: focus left \(target.bundleID), aborted without typing")
                 return
             }
             if matched {
-                FaceHUDController.shared.show(state: .success, label: "验证通过", autoHideAfter: 1.4)
-                self.typeCachedPasswordIntoFocusedField(context: "gui-auth:\(target.bundleID)(pid=\(target.pid))")
+                let (secret, status, keyMs) = prefetch.take()
+                defer { secret?.wipe() }
+                guard let lockedSecret = secret else {
+                    FaceHUDController.shared.show(state: .failed, label: "未读取密码", autoHideAfter: 1.3)
+                    self.log("[gui-auth:\(target.bundleID)] failed to read Keychain (OSStatus=\(status), keyMs=\(keyMs))")
+                    return
+                }
+                let targetPid: pid_t? = cfg.guiAuthTargetedPost ? target.pid : nil
+                let typed = self.injectLockedSecret(
+                    lockedSecret,
+                    targetPid: targetPid,
+                    stillValid: { self.isTargetAuthFieldStillFocused(target) }
+                )
+                if typed {
+                    FaceHUDController.shared.show(state: .success, label: "验证通过", autoHideAfter: 1.4)
+                    self.log("[gui-auth:\(target.bundleID)(pid=\(target.pid))] typed credentials via CGEvent (keyMs=\(keyMs), targetedPid=\(targetPid != nil))")
+                } else {
+                    FaceHUDController.shared.show(state: .hide)
+                    self.log("[gui-auth:\(target.bundleID)(pid=\(target.pid))] focus changed mid-injection, aborted before Return")
+                }
             } else {
                 FaceHUDController.shared.show(state: .failed, label: "未识别", autoHideAfter: 1.3)
             }
         }
-    }
-
-    private func typeCachedPasswordIntoFocusedField(context: String) {
-        var password: String?
-        var keyMs = 0
-        passwordLock.lock()
-        password = cachedPassword
-        passwordLock.unlock()
-
-        if password == nil || password?.isEmpty == true {
-            let tKey = Date()
-            let (maybePwd, status) = PasswordKeychain.loadWithStatus()
-            keyMs = Int(Date().timeIntervalSince(tKey) * 1000)
-            guard let loaded = maybePwd, !loaded.isEmpty else {
-                log("[\(context)] failed to read password from Keychain (OSStatus=\(status), keyMs=\(keyMs))")
-                return
-            }
-            password = loaded
-            passwordLock.lock()
-            cachedPassword = loaded
-            passwordLock.unlock()
-        }
-        guard let pwd = password, !pwd.isEmpty else { return }
-        typeUnicodeString(pwd)
-        Thread.sleep(forTimeInterval: 0.015)
-        sendKeyCode(36) // Return
-        log("[\(context)] typed credentials via CGEvent (keyMs=\(keyMs))")
     }
 
     private func loadCachedStore() -> TemplateStore {
@@ -729,13 +869,11 @@ final class UnlockDaemon {
         return loaded
     }
 
+    // MARK: - Lock-Screen Auto Unlock
+
     private func attemptUnlock(source: String) {
-        guard !verifyInFlight else { return }
         guard Self.isScreenCurrentlyLocked() else { return }
-        guard !paths.isPaused() else {
-            clearCachedPassword()
-            return
-        }
+        guard !paths.isPaused() else { return }
 
         let store = loadCachedStore()
         guard !store.templates.isEmpty else {
@@ -750,22 +888,26 @@ final class UnlockDaemon {
             log("attempt(\(source)): Accessibility permission not granted")
             return
         }
+        guard tryBeginExclusiveVerify() else { return }
 
-        verifyInFlight = true
-        let cfg = paths.loadConfig()
+        let cfg = loadCachedConfig()
         let wakeStart = Date()
+        // Overlap Keychain read with ~307ms camera power-on so password stays out of idle RAM with 0ms penalty
+        let prefetch = EphemeralSecretPrefetch()
         log("attempt(\(source)): started (warmup=\(cfg.warmupFrames), backend=\(cfg.backend), avfAuth=\(warmAVF.isAuthorized))")
-        // Launch capture immediately on userInteractive QoS in parallel with showing HUD
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let self = self else { return }
+
+        DispatchQueue.global(qos: .userInteractive).async {
+            var matched = false
+            var info = "aborted"
             defer {
+                prefetch.discard()
+                self.finishVerify(matched: matched, info: info)
                 DispatchQueue.main.async {
-                    self.verifyInFlight = false
                     self.earlyWakeStart = nil
                     self.earlyWakeSource = ""
                 }
             }
-            let (matched, _) = self.performFastMatch(
+            (matched, info) = self.performFastMatch(
                 source: source,
                 store: store,
                 cfg: cfg,
@@ -775,7 +917,7 @@ final class UnlockDaemon {
             )
             if matched {
                 FaceHUDController.shared.show(state: .success, label: "已解锁", autoHideAfter: 1.5)
-                self.performPasswordEntry(wakeFirst: cfg.wakeLockFieldBeforeTyping)
+                self.performPasswordEntry(wakeFirst: cfg.wakeLockFieldBeforeTyping, prefetch: prefetch)
             } else if Self.isScreenCurrentlyLocked() {
                 FaceHUDController.shared.show(state: .failed, label: "未识别", autoHideAfter: 1.5)
             } else {
@@ -785,27 +927,7 @@ final class UnlockDaemon {
         FaceHUDController.shared.show(state: .scanning, label: "正在识别面容", autoHideAfter: 8.0)
     }
 
-    private func reloadCachedPassword(reason: String) {
-        guard !paths.isPaused(), PasswordKeychain.exists() else {
-            clearCachedPassword()
-            return
-        }
-        let t0 = Date()
-        let (pwd, status) = PasswordKeychain.loadWithStatus()
-        let dt = Int(Date().timeIntervalSince(t0) * 1000)
-        passwordLock.lock()
-        cachedPassword = (pwd?.isEmpty == false) ? pwd : nil
-        passwordLock.unlock()
-        log("keychain cache(\(reason)): ok=\(pwd != nil) status=\(status) dt=\(dt)ms")
-    }
-
-    private func clearCachedPassword() {
-        passwordLock.lock()
-        cachedPassword = nil
-        passwordLock.unlock()
-    }
-
-    private func performPasswordEntry(wakeFirst: Bool) {
+    private func performPasswordEntry(wakeFirst: Bool, prefetch: EphemeralSecretPrefetch) {
         guard Self.isScreenCurrentlyLocked() else { return }
         // If an early power-wake matched before the display panel finished lighting up,
         // wait briefly (<=400ms) for the display to wake so loginwindow receives every keystroke.
@@ -822,38 +944,29 @@ final class UnlockDaemon {
             log("waited \(waitMs)ms for display wake before typing")
             guard Self.isScreenCurrentlyLocked() else { return }
         }
-        var password: String?
-        var keyMs = 0
-        passwordLock.lock()
-        password = cachedPassword
-        passwordLock.unlock()
 
-        if password == nil || password?.isEmpty == true {
-            let tKey = Date()
-            let (maybePwd, status) = PasswordKeychain.loadWithStatus()
-            keyMs = Int(Date().timeIntervalSince(tKey) * 1000)
-            guard let loaded = maybePwd, !loaded.isEmpty else {
-                log("failed to read password from Keychain (OSStatus=\(status), keyMs=\(keyMs))")
-                return
-            }
-            password = loaded
-            passwordLock.lock()
-            cachedPassword = loaded
-            passwordLock.unlock()
+        let (secret, status, keyMs) = prefetch.take()
+        defer { secret?.wipe() }
+        guard let lockedSecret = secret else {
+            log("failed to read password from Keychain (OSStatus=\(status), keyMs=\(keyMs))")
+            return
         }
 
-        guard let pwd = password, !pwd.isEmpty else { return }
-
         if wakeFirst {
-            sendKeyCode(56)
+            sendKeyCode(56, targetPid: nil)
             Thread.sleep(forTimeInterval: 0.015)
         }
 
-        guard Self.isScreenCurrentlyLocked() else { return }
-        typeUnicodeString(pwd)
-        Thread.sleep(forTimeInterval: 0.010)
-        sendKeyCode(36) // Return
-        log("typed unlock credentials via CGEvent (keyMs=\(keyMs))")
+        let typed = injectLockedSecret(
+            lockedSecret,
+            targetPid: nil,
+            stillValid: { Self.isScreenCurrentlyLocked() }
+        )
+        guard typed else {
+            log("screen unlocked mid-typing, aborted Return keystroke")
+            return
+        }
+        log("typed unlock credentials via CGEvent (prefetchKeyMs=\(keyMs))")
 
         // Verify unlock succeeded so we don't spam wrong password on future wakes
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
@@ -868,25 +981,67 @@ final class UnlockDaemon {
         }
     }
 
-    private func typeUnicodeString(_ str: String) {
+    // MARK: - Hardened CGEvent Keystroke Injection
+
+    /// Injects UTF-16 credentials in batched CGEvent chunks (up to 16 UniChars per event, preserving
+    /// UTF-16 surrogate pairs) and re-validates `stillValid()` before every chunk and before pressing Return.
+    private func injectLockedSecret(
+        _ secret: LockedSecret,
+        targetPid: pid_t?,
+        stillValid: () -> Bool
+    ) -> Bool {
+        guard stillValid() else { return false }
         let src = CGEventSource(stateID: .hidSystemState)
-        for scalar in str.unicodeScalars {
-            var utf16 = Array(String(scalar).utf16)
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-                Thread.sleep(forTimeInterval: 0.001)
+        let maxChunk = 16
+
+        let chunksDelivered = secret.withUTF16Units { units -> Bool in
+            var idx = 0
+            while idx < units.count {
+                guard stillValid() else { return false }
+                var end = min(units.count, idx + maxChunk)
+                // Do not split a UTF-16 surrogate pair across two CGEvent chunks
+                if end < units.count && units[end - 1] >= 0xD800 && units[end - 1] <= 0xDBFF {
+                    end -= 1
+                }
+                let len = end - idx
+                guard len > 0,
+                      let base = units.baseAddress?.advanced(by: idx),
+                      let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
+                    return false
+                }
+                down.keyboardSetUnicodeString(stringLength: len, unicodeString: base)
+                up.keyboardSetUnicodeString(stringLength: len, unicodeString: base)
+                postKeyboardEvents(down: down, up: up, targetPid: targetPid)
+                idx = end
+                if idx < units.count {
+                    Thread.sleep(forTimeInterval: 0.001)
+                }
             }
-        }
+            return true
+        } ?? false
+
+        guard chunksDelivered else { return false }
+        Thread.sleep(forTimeInterval: 0.010)
+        // Final focus / lock-state check immediately before submitting Return
+        guard stillValid() else { return false }
+        sendKeyCode(36, targetPid: targetPid)
+        return true
     }
 
-    private func sendKeyCode(_ keyCode: CGKeyCode) {
+    private func sendKeyCode(_ keyCode: CGKeyCode, targetPid: pid_t?) {
         let src = CGEventSource(stateID: .hidSystemState)
         if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
            let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
+            postKeyboardEvents(down: down, up: up, targetPid: targetPid)
+        }
+    }
+
+    private func postKeyboardEvents(down: CGEvent, up: CGEvent, targetPid: pid_t?) {
+        if let pid = targetPid, pid > 0 {
+            down.postToPid(pid)
+            up.postToPid(pid)
+        } else {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
@@ -908,7 +1063,7 @@ final class UnlockDaemon {
                 try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: logURL.path)
             }
         }
-        if paths.loadConfig().daemonDebug {
+        if loadCachedConfig().daemonDebug {
             fputs(line, stderr)
         }
     }

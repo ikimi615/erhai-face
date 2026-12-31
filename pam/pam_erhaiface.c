@@ -59,7 +59,33 @@ static int is_ssh_session(void) {
            getenv("SSH_CLIENT") != NULL;
 }
 
+#define ERHAI_FACE_BIN_DIR "/usr/local/bin"
+#define ERHAI_FACE_LIB_DIR "/usr/local/lib/erhai-face"
+
+static int verify_dir_safe(const char *dir_path, int must_exist) {
+    struct stat st;
+    if (lstat(dir_path, &st) != 0) {
+        return must_exist ? 0 : 1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+    if (st.st_uid != 0) {
+        return 0;
+    }
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
 static int verify_binary_safe(const char *path) {
+    if (!verify_dir_safe(ERHAI_FACE_BIN_DIR, 1)) {
+        return 0;
+    }
+    if (!verify_dir_safe(ERHAI_FACE_LIB_DIR, 0)) {
+        return 0;
+    }
     struct stat st;
     if (lstat(path, &st) != 0) {
         return 0;

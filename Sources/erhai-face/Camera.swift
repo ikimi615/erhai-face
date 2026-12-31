@@ -287,6 +287,7 @@ private final class SingleFrameDelegate: NSObject, AVCaptureVideoDataOutputSampl
 final class WarmAVFCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let queue = DispatchQueue(label: "com.erhai.face.warmavf", qos: .userInteractive)
     private let sessionQueue = DispatchQueue(label: "com.erhai.face.avf-session", qos: .userInteractive)
+    private let streamGate = DispatchSemaphore(value: 1)
     private let stateLock = NSLock()
     private var session: AVCaptureSession?
     private var pixelBufferHandler: ((CVPixelBuffer, Int) -> Bool)?
@@ -375,9 +376,17 @@ final class WarmAVFCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     /// Streams raw zero-copy CVPixelBuffers until `handler` returns `true`, `maxFrames` is reached, or `timeout` elapses.
+    /// Serialized by `streamGate` so concurrent callers cannot clobber `doneSem` / `pixelBufferHandler`.
     /// Returns immediately on completion while `stopRunning()` runs asynchronously on `sessionQueue` (~357ms saved).
     func runPixelBufferStream(maxFrames: Int, timeout: Double, handler: @escaping (CVPixelBuffer, Int) -> Bool) -> Bool {
         guard prepareIfAuthorized() else { return false }
+        let gateStart = Date()
+        guard streamGate.wait(timeout: .now() + max(0.2, timeout)) == .success else {
+            return false
+        }
+        defer { streamGate.signal() }
+
+        let remainingTimeout = max(0.2, timeout - Date().timeIntervalSince(gateStart))
         stateLock.lock()
         guard let s = session else {
             stateLock.unlock()
@@ -403,7 +412,7 @@ final class WarmAVFCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
         }
 
-        _ = sem.wait(timeout: .now() + timeout)
+        _ = sem.wait(timeout: .now() + remainingTimeout)
 
         stateLock.lock()
         let gotAny = frameIndex > 0

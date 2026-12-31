@@ -17,6 +17,7 @@ done
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG_DIR="${HOME}/.config/erhai-face"
 BIN_DST="/usr/local/bin/erhai-face"
+BUNDLED_LIB_DIR="/usr/local/lib/erhai-face"
 SHARE_DIR="/usr/local/share/erhai-face"
 
 echo "==> 1/5 停止并卸载锁屏守护进程..."
@@ -32,8 +33,9 @@ else
   security delete-generic-password -s "com.erhai.face-unlock" -a "$USER" >/dev/null 2>&1 || true
 fi
 
-echo "==> 4/5 删除二进制与资源文件..."
+echo "==> 4/5 删除二进制、隔离运行时库与资源文件..."
 sudo rm -f "$BIN_DST"
+sudo rm -rf "$BUNDLED_LIB_DIR"
 sudo rm -rf "$SHARE_DIR"
 
 echo "==> 5/5 清理本地数据目录..."

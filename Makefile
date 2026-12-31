@@ -3,12 +3,17 @@ SWIFT_SOURCES := $(wildcard Sources/erhai-face/*.swift)
 ORT_OBJ := $(BUILD_DIR)/ort_shim.o
 ORT_INC := /opt/homebrew/opt/onnxruntime/include/onnxruntime
 ORT_LIB := /opt/homebrew/opt/onnxruntime/lib
+BUNDLED_ORT_LIB := /usr/local/lib/erhai-face
 BIN := $(BUILD_DIR)/erhai-face
 PAM_SO := $(BUILD_DIR)/pam_erhaiface.so
 
+CERT_NAME := Erhai Face Local Signer
+DETECTED_CERT := $(shell security find-identity -v -p codesigning 2>/dev/null | grep -F "$(CERT_NAME)" | head -n1 | awk '{print $$2}')
+CODESIGN_ID ?= $(if $(DETECTED_CERT),$(DETECTED_CERT),-)
+
 FRAMEWORKS := -framework Foundation -framework AppKit -framework SwiftUI -framework AVFoundation -framework Vision -framework CoreML -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework ImageIO -framework Accelerate -framework Security -framework ApplicationServices -framework IOKit
 
-.PHONY: all clean download-models install-sudo uninstall-sudo install-daemon uninstall-daemon uninstall
+.PHONY: all clean setup-codesign download-models download-models-apache install-sudo uninstall-sudo install-daemon uninstall-daemon uninstall
 
 all: $(BIN) $(PAM_SO)
 
@@ -18,21 +23,28 @@ $(BUILD_DIR):
 $(ORT_OBJ): Sources/erhai-face/ort_shim.c Sources/erhai-face/ort_shim.h | $(BUILD_DIR)
 	clang -O2 -Wall -Wextra -arch arm64 -I$(ORT_INC) -c Sources/erhai-face/ort_shim.c -o $(ORT_OBJ)
 
-$(BIN): $(SWIFT_SOURCES) $(ORT_OBJ) Sources/erhai-face/ort_shim.h Info.plist | $(BUILD_DIR)
+$(BIN): $(SWIFT_SOURCES) $(ORT_OBJ) Sources/erhai-face/ort_shim.h Info.plist Entitlements.plist | $(BUILD_DIR)
 	swiftc -O -target arm64-apple-macosx15.0 \
 		-import-objc-header Sources/erhai-face/ort_shim.h \
 		$(SWIFT_SOURCES) $(ORT_OBJ) $(FRAMEWORKS) \
 		-L$(ORT_LIB) -lonnxruntime \
+		-Xlinker -rpath -Xlinker $(BUNDLED_ORT_LIB) \
 		-Xlinker -rpath -Xlinker $(ORT_LIB) \
 		-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info.plist \
 		-o $(BIN)
-	codesign --force --sign - --identifier com.erhai.face-unlock $(BIN)
+	codesign --force --options runtime --entitlements Entitlements.plist --sign "$(CODESIGN_ID)" --identifier com.erhai.face-unlock $(BIN)
 
 $(PAM_SO): pam/pam_erhaiface.c | $(BUILD_DIR)
 	clang -O2 -Wall -Wextra -arch arm64 -dynamiclib -install_name /usr/local/lib/pam/pam_erhaiface.so -lpam pam/pam_erhaiface.c -o $(PAM_SO)
 
+setup-codesign:
+	bash scripts/setup-codesign.sh
+
 download-models:
 	bash scripts/download-models.sh
+
+download-models-apache:
+	bash scripts/download-models.sh --apache-only
 
 install-sudo: all
 	bash scripts/install-sudo.sh

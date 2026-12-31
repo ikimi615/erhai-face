@@ -13,6 +13,7 @@ struct ExtractedFace {
     let faceWidthRatio: Double
     let meanBrightness: Double
     let hasEyes: Bool
+    let livenessScore: Float?
     let captureQuality: Float?
     let yawDegrees: Double?
     let rollDegrees: Double?
@@ -24,6 +25,7 @@ enum FaceExtractionResult {
     case tooSmall(Double)
     case tooDark(Double)
     case eyesMissing
+    case spoofDetected(Double)
     case failed(String)
 }
 
@@ -36,42 +38,100 @@ struct MatchResult {
     let minCosine: Double
 }
 
+struct OnnxModelSpec {
+    let yunetPath: String
+    let recognizerPath: String
+    let fasPath: String?
+    let normMode: Int32
+    let modelName: String
+    let revision: Int
+}
+
 final class FaceEngine {
     static let outputSize = 224
     static let modelName = "vision-featureprint"
     static let onnxModelName = "mbf-w600k"
     static let onnxRevision = 100
+    static let sfaceModelName = "sface-2021dec"
+    static let sfaceRevision = 200
     // Software CoreImage context crops 224x224 from 420v CVPixelBuffer in ~2ms without touching Metal on lock screen.
     private static let cpuCIContext = CIContext(options: [.useSoftwareRenderer: true])
     private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
 
-    // Cached ONNX Runtime engine (YuNet 640x640 + MobileFaceNet w600k_mbf 112x112)
+    // Cached ONNX Runtime engine (YuNet 640x640 + MobileFaceNet/SFace 112x112 + optional MiniFASNetV2 128x128)
     private static let onnxLock = NSLock()
     private static var onnxEngine: OpaquePointer?
-    private static var onnxLoadedThreads = 0
-    private static var onnxInitFailed = false
+    private static var onnxLoadedKey: String = ""
+    private static var onnxLoadedModelName: String = onnxModelName
+    private static var onnxLoadedRevision: Int = onnxRevision
 
-    static func findOnnxModelPaths() -> (yunet: String, mbf: String)? {
+    private static func candidateModelDirs() -> [String] {
         let fm = FileManager.default
         let exeDir = URL(fileURLWithPath: CommandLine.arguments.first ?? "").deletingLastPathComponent()
-        let candidates = [
+        return [
             "/usr/local/share/erhai-face/models",
             exeDir.appendingPathComponent("../Models").path,
             fm.currentDirectoryPath + "/Models",
             NSHomeDirectory() + "/.config/erhai-face/models"
         ]
-        for dir in candidates {
+    }
+
+    static func findOnnxModelSpec(engine: String = "onnx") -> OnnxModelSpec? {
+        guard engine == "onnx" || engine == "sface" else { return nil }
+        let fm = FileManager.default
+        let recFilename = (engine == "sface") ? "sface.onnx" : "w600k_mbf.onnx"
+        let normMode: Int32 = (engine == "sface") ? Int32(ERHAI_NORM_RAW255) : Int32(ERHAI_NORM_ARCFACE)
+        let modelId = (engine == "sface") ? sfaceModelName : onnxModelName
+        let rev = (engine == "sface") ? sfaceRevision : onnxRevision
+
+        for dir in candidateModelDirs() {
             let yn = (dir as NSString).appendingPathComponent("yunet.onnx")
-            let mb = (dir as NSString).appendingPathComponent("w600k_mbf.onnx")
-            if fm.fileExists(atPath: yn) && fm.fileExists(atPath: mb) {
-                return (yn, mb)
+            let rec = (dir as NSString).appendingPathComponent(recFilename)
+            if fm.fileExists(atPath: yn) && fm.fileExists(atPath: rec) {
+                let fasCandidate = (dir as NSString).appendingPathComponent("minifasnet_v2.onnx")
+                let fas = fm.fileExists(atPath: fasCandidate) ? fasCandidate : nil
+                return OnnxModelSpec(
+                    yunetPath: yn,
+                    recognizerPath: rec,
+                    fasPath: fas,
+                    normMode: normMode,
+                    modelName: modelId,
+                    revision: rev
+                )
             }
         }
         return nil
     }
 
     static var isOnnxAvailable: Bool {
-        findOnnxModelPaths() != nil
+        findOnnxModelSpec(engine: "onnx") != nil
+    }
+
+    static var isSfaceAvailable: Bool {
+        findOnnxModelSpec(engine: "sface") != nil
+    }
+
+    static var isAntiSpoofAvailable: Bool {
+        let fm = FileManager.default
+        for dir in candidateModelDirs() {
+            let p = (dir as NSString).appendingPathComponent("minifasnet_v2.onnx")
+            if fm.fileExists(atPath: p) { return true }
+        }
+        return false
+    }
+
+    static func isOnnxEngineReady(for engine: String) -> Bool {
+        findOnnxModelSpec(engine: engine) != nil
+    }
+
+    static func activeThresholds(for config: AppConfig) -> (threshold: Double, minCosine: Double) {
+        if config.engine == "onnx" && isOnnxAvailable {
+            return (config.onnxThreshold, config.onnxMinCosine)
+        }
+        if config.engine == "sface" && isSfaceAvailable {
+            return (config.sfaceThreshold, config.sfaceMinCosine)
+        }
+        return (config.threshold, config.minCosineSimilarity)
     }
 
     /// Route a Vision request to CPU compute device when available to avoid Adreno GPU stalls on lock screen.
@@ -86,35 +146,46 @@ final class FaceEngine {
         }
     }
 
-    private static func getOnnxEngine(threads: Int) -> OpaquePointer? {
+    private static func getOnnxEngine(engine: String, threads: Int) -> (OpaquePointer, String, Int)? {
+        guard let spec = findOnnxModelSpec(engine: engine) else {
+            return nil
+        }
+        let t = max(1, min(8, threads))
+        let key = "\(engine)|\(t)|\(spec.recognizerPath)|\(spec.fasPath ?? "none")"
+
         onnxLock.lock()
         defer { onnxLock.unlock() }
-        if let eng = onnxEngine, onnxLoadedThreads == threads {
-            return eng
-        }
-        if onnxInitFailed { return nil }
-        guard let paths = findOnnxModelPaths() else {
-            onnxInitFailed = true
-            return nil
+        if let eng = onnxEngine, onnxLoadedKey == key {
+            return (eng, onnxLoadedModelName, onnxLoadedRevision)
         }
         if let old = onnxEngine {
             erhai_ort_destroy(old)
             onnxEngine = nil
+            onnxLoadedKey = ""
         }
         var errBuf = [CChar](repeating: 0, count: 512)
-        let t = max(1, min(8, threads))
-        guard let eng = erhai_ort_create(paths.yunet, paths.mbf, Int32(t), &errBuf, errBuf.count) else {
-            onnxInitFailed = true
+        guard let eng = erhai_ort_create(
+            spec.yunetPath,
+            spec.recognizerPath,
+            spec.normMode,
+            spec.fasPath,
+            Int32(t),
+            &errBuf,
+            errBuf.count
+        ) else {
             return nil
         }
         onnxEngine = eng
-        onnxLoadedThreads = t
-        return eng
+        onnxLoadedKey = key
+        onnxLoadedModelName = spec.modelName
+        onnxLoadedRevision = spec.revision
+        return (eng, spec.modelName, spec.revision)
     }
 
     /// Pre-warm active recognizer so wake-time recognition avoids cold load lag.
     static func warmUp(engine: String = "onnx", forceCPU: Bool = true, onnxThreads: Int = 6) {
-        if engine == "onnx", getOnnxEngine(threads: onnxThreads) != nil {
+        if (engine == "onnx" || engine == "sface"),
+           getOnnxEngine(engine: engine, threads: onnxThreads) != nil {
             return
         }
         let size = 64
@@ -145,9 +216,9 @@ final class FaceEngine {
             return .failed("图像尺寸无效")
         }
         let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        if config.engine == "onnx",
+        if (config.engine == "onnx" || config.engine == "sface"),
            (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
-           let eng = getOnnxEngine(threads: config.onnxThreads) {
+           let (eng, modelId, rev) = getOnnxEngine(engine: config.engine, threads: config.onnxThreads) {
             CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
             guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)?.assumingMemoryBound(to: UInt8.self),
@@ -156,9 +227,15 @@ final class FaceEngine {
             }
             let yStride = Int32(CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0))
             let uvStride = Int32(CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1))
+            let runFas: Int32 = config.antiSpoofEnabled ? 1 : 0
+            let minLive = Float(config.antiSpoofThreshold)
             var res = ErhaiOrtResult()
-            let rc = erhai_ort_extract_nv12(eng, yBase, yStride, uvBase, uvStride, Int32(imgW), Int32(imgH), 0.65, &res)
-            return wrapOnnxResult(rc: rc, res: &res, config: config)
+            let rc = erhai_ort_extract_nv12(
+                eng, yBase, yStride, uvBase, uvStride,
+                Int32(imgW), Int32(imgH), 0.65,
+                runFas, minLive, &res
+            )
+            return wrapOnnxResult(rc: rc, res: &res, modelId: modelId, revision: rev, config: config)
         }
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         return extractCore(handler: handler, config: config, requireQuality: requireQuality, forceCPUOverride: forceCPUOverride) { face in
@@ -170,7 +247,8 @@ final class FaceEngine {
         guard image.width > 0, image.height > 0 else {
             return .failed("图像尺寸无效")
         }
-        if config.engine == "onnx", let eng = getOnnxEngine(threads: config.onnxThreads) {
+        if (config.engine == "onnx" || config.engine == "sface"),
+           let (eng, modelId, rev) = getOnnxEngine(engine: config.engine, threads: config.onnxThreads) {
             let w = image.width, h = image.height
             var rgba = [UInt8](repeating: 0, count: w * h * 4)
             guard let ctx = CGContext(
@@ -181,11 +259,17 @@ final class FaceEngine {
                 return .failed("RGBA 转换失败")
             }
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let runFas: Int32 = config.antiSpoofEnabled ? 1 : 0
+            let minLive = Float(config.antiSpoofThreshold)
             var res = ErhaiOrtResult()
             let rc = rgba.withUnsafeBytes { raw in
-                erhai_ort_extract_rgba(eng, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), Int32(w * 4), Int32(w), Int32(h), 0.65, &res)
+                erhai_ort_extract_rgba(
+                    eng, raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                    Int32(w * 4), Int32(w), Int32(h), 0.65,
+                    runFas, minLive, &res
+                )
             }
-            return wrapOnnxResult(rc: rc, res: &res, config: config)
+            return wrapOnnxResult(rc: rc, res: &res, modelId: modelId, revision: rev, config: config)
         }
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         return extractCore(handler: handler, config: config, requireQuality: requireQuality, forceCPUOverride: forceCPUOverride) { face in
@@ -193,30 +277,44 @@ final class FaceEngine {
         }
     }
 
-    private static func wrapOnnxResult(rc: Int32, res: inout ErhaiOrtResult, config: AppConfig) -> FaceExtractionResult {
+    private static func wrapOnnxResult(rc: Int32, res: inout ErhaiOrtResult, modelId: String, revision: Int, config: AppConfig) -> FaceExtractionResult {
         if rc < 0 { return .failed("ONNX 推理失败") }
         if rc == 0 || res.found == 0 { return .noFace }
         let widthRatio = Double(res.w)
         if widthRatio < config.minFaceWidthRatio {
             return .tooSmall(widthRatio)
         }
+        let hasEyes = (res.has_eyes != 0)
+        if config.requireEyeLandmarks && !hasEyes {
+            return .eyesMissing
+        }
         let brightness = Double(res.brightness)
         if brightness < config.minMeanBrightness {
             return .tooDark(brightness)
         }
-        let vec = withUnsafeBytes(of: &res.embedding) { raw in
-            Array(raw.bindMemory(to: Float.self))
+        let liveness: Float? = (res.spoof_checked != 0) ? res.liveness_score : nil
+        if config.antiSpoofEnabled, let lv = liveness, Double(lv) < config.antiSpoofThreshold {
+            return .spoofDetected(Double(lv))
+        }
+        let dim = Int(res.embedding_dim)
+        guard dim > 0, dim <= Int(ERHAI_MAX_EMB_DIM) else {
+            return .failed("ONNX 特征维度无效 (\(dim))")
+        }
+        let vec = withUnsafeBytes(of: &res.embedding) { raw -> [Float] in
+            let buf = raw.bindMemory(to: Float.self)
+            return Array(buf.prefix(dim))
         }
         return .success(ExtractedFace(
             embedding: vec,
-            revision: onnxRevision,
-            model: onnxModelName,
+            revision: revision,
+            model: modelId,
             faceWidthRatio: widthRatio,
             meanBrightness: brightness,
-            hasEyes: true,
+            hasEyes: hasEyes,
+            livenessScore: liveness,
             captureQuality: res.score,
-            yawDegrees: nil,
-            rollDegrees: nil
+            yawDegrees: Double(res.yaw_deg),
+            rollDegrees: Double(res.roll_deg)
         ))
     }
 
@@ -323,6 +421,7 @@ final class FaceEngine {
             faceWidthRatio: widthRatio,
             meanBrightness: brightness,
             hasEyes: hasEyes,
+            livenessScore: nil,
             captureQuality: quality,
             yawDegrees: yawDeg,
             rollDegrees: rollDeg
@@ -330,9 +429,18 @@ final class FaceEngine {
     }
 
     static func match(embedding: [Float], revision: Int, model: String = modelName, against templates: [FaceTemplate], config: AppConfig) -> MatchResult {
-        let isOnnx = (model == onnxModelName)
-        let effThreshold = isOnnx ? config.onnxThreshold : config.threshold
-        let effMinCosine = isOnnx ? config.onnxMinCosine : config.minCosineSimilarity
+        let effThreshold: Double
+        let effMinCosine: Double
+        if model == onnxModelName {
+            effThreshold = config.onnxThreshold
+            effMinCosine = config.onnxMinCosine
+        } else if model == sfaceModelName {
+            effThreshold = config.sfaceThreshold
+            effMinCosine = config.sfaceMinCosine
+        } else {
+            effThreshold = config.threshold
+            effMinCosine = config.minCosineSimilarity
+        }
 
         var bestTpl: FaceTemplate? = nil
         var bestDist = Double.infinity

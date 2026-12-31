@@ -3,11 +3,11 @@ import Foundation
 struct AppConfig: Codable {
     /// Camera backend: "auto", "erhai", or "avf"
     var backend: String = "auto"
-    /// Maximum Euclidean distance between L2-normalized embeddings for a match (lower = stricter).
+    /// Maximum Euclidean distance between L2-normalized Vision embeddings for a match (lower = stricter).
     /// Note: typical same-person Vision feature-print distance on eye-aligned face crops is ~0.35-0.65;
     /// calibrate with `erhai-face verify --verbose` on your tablet lighting!
     var threshold: Double = 0.62
-    /// Minimum cosine similarity (derived from L2 distance for unit vectors: 1 - d^2/2)
+    /// Minimum cosine similarity for Vision embeddings (derived from L2 distance for unit vectors: 1 - d^2/2)
     var minCosineSimilarity: Double = 0.80
     /// Verification timeout in seconds
     var timeoutSeconds: Double = 5.0
@@ -25,7 +25,7 @@ struct AppConfig: Codable {
     var wakeLockFieldBeforeTyping: Bool = true
     /// Optional brightness range check (0..1)
     var minMeanBrightness: Double = 0.08
-    /// Check liveness lightly via requiring eye landmarks present
+    /// Check facial landmark topology (both Vision eye landmarks and ONNX 5-point geometry)
     var requireEyeLandmarks: Bool = true
     /// Enable verbose logging in unlock daemon
     var daemonDebug: Bool = false
@@ -41,7 +41,7 @@ struct AppConfig: Codable {
     var hudOffsetY: Double = 3
     /// Force Vision to run on CPU instead of Adreno 830 GPU (avoids 3s+ lock-screen GPU contention stalls)
     var forceCPU: Bool = true
-    /// Recognition engine: "onnx" (YuNet + MobileFaceNet w600k_mbf, ~16ms CPU), "vision-rev1", or "vision-rev2"
+    /// Recognition engine: "onnx" (YuNet + MobileFaceNet w600k_mbf), "sface" (YuNet + OpenCV SFace Apache-2.0), "vision-rev1", or "vision-rev2"
     var engine: String = "onnx"
     /// Intra-op CPU threads for ONNX Runtime (default 6 balances speed & responsiveness on 8-core Snapdragon)
     var onnxThreads: Int = 6
@@ -49,8 +49,18 @@ struct AppConfig: Codable {
     var onnxThreshold: Double = 1.05
     /// Minimum cosine similarity for ONNX MobileFaceNet embeddings (typical same-person: 0.55..0.85, diff: <0.25)
     var onnxMinCosine: Double = 0.45
+    /// Maximum Euclidean distance for OpenCV Zoo SFace L2-normalized 128-d embeddings (official default: 1.128)
+    var sfaceThreshold: Double = 1.128
+    /// Minimum cosine similarity for OpenCV Zoo SFace 128-d embeddings (official default: 0.363)
+    var sfaceMinCosine: Double = 0.363
+    /// Run MiniFASNetV2 silent anti-spoofing check when minifasnet_v2.onnx is installed
+    var antiSpoofEnabled: Bool = true
+    /// Minimum real-face probability [0.05..0.99] from MiniFASNetV2 (default 0.50 = logit_diff >= 0)
+    var antiSpoofThreshold: Double = 0.50
     /// Auto-trigger face auth on trusted macOS GUI password dialogs (SecurityAgent / LocalAuthenticationRemoteService / CoreServicesUIAgent)
     var guiAuthEnabled: Bool = true
+    /// Deliver GUI dialog keystrokes via CGEvent.postToPid instead of global HID tap (opt-in; some XPC sheets require HID tap)
+    var guiAuthTargetedPost: Bool = false
 
     static let `default` = AppConfig()
 
@@ -82,7 +92,12 @@ struct AppConfig: Codable {
         onnxThreads = try c.decodeIfPresent(Int.self, forKey: .onnxThreads) ?? d.onnxThreads
         onnxThreshold = try c.decodeIfPresent(Double.self, forKey: .onnxThreshold) ?? d.onnxThreshold
         onnxMinCosine = try c.decodeIfPresent(Double.self, forKey: .onnxMinCosine) ?? d.onnxMinCosine
+        sfaceThreshold = try c.decodeIfPresent(Double.self, forKey: .sfaceThreshold) ?? d.sfaceThreshold
+        sfaceMinCosine = try c.decodeIfPresent(Double.self, forKey: .sfaceMinCosine) ?? d.sfaceMinCosine
+        antiSpoofEnabled = try c.decodeIfPresent(Bool.self, forKey: .antiSpoofEnabled) ?? d.antiSpoofEnabled
+        antiSpoofThreshold = try c.decodeIfPresent(Double.self, forKey: .antiSpoofThreshold) ?? d.antiSpoofThreshold
         guiAuthEnabled = try c.decodeIfPresent(Bool.self, forKey: .guiAuthEnabled) ?? d.guiAuthEnabled
+        guiAuthTargetedPost = try c.decodeIfPresent(Bool.self, forKey: .guiAuthTargetedPost) ?? d.guiAuthTargetedPost
     }
 }
 
@@ -93,9 +108,9 @@ struct FaceTemplate: Codable, Identifiable {
     var embeddingDim: Int
     /// Base64-encoded little-endian Float32 L2-normalized embedding
     var embeddingBase64: String
-    /// Vision revision used to generate this embedding
+    /// Engine revision used to generate this embedding
     var revision: Int
-    /// Source model identifier ("vision-fp-v2" etc.)
+    /// Source model identifier ("mbf-w600k", "sface-2021dec", "vision-featureprint", etc.)
     var model: String
 
     func floatVector() -> [Float]? {
